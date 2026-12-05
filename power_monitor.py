@@ -89,6 +89,8 @@ DTEK_SOURCE_URL = os.environ.get("DTEK_SOURCE_URL", "")
 DTEK_GROUP = normalize_group(os.environ.get("DTEK_GROUP", "2.1"))
 DTEK_POLL_INTERVAL = int(os.environ.get("DTEK_POLL_INTERVAL", "300"))
 DTEK_STALE_HOURS = float(os.environ.get("DTEK_STALE_HOURS", "2"))
+# Warn in the chat when the schedule source fails/stops updating this long (0 = never).
+DTEK_ALERT_HOURS = float(os.environ.get("DTEK_ALERT_HOURS", "3"))
 DTEK_STATE_FILE = os.environ.get("DTEK_STATE_FILE", str(Path(STATS_FILE).with_name("dtek_state.json")))
 # Pin the schedule messages of today and later (unpinned when their day is over).
 DTEK_PIN = os.environ.get("DTEK_PIN", "true").strip().lower() in ("1", "true", "yes", "on")
@@ -713,7 +715,8 @@ async def main():
                            send=dtek_send, edit=lambda mid, text: edit_msg(bot, mid, text),
                            pin=(lambda mid: pin_msg(bot, mid)) if DTEK_PIN else None,
                            unpin=lambda mid: unpin_msg(bot, mid),
-                           poll_interval=DTEK_POLL_INTERVAL, stale_hours=DTEK_STALE_HOURS)
+                           poll_interval=DTEK_POLL_INTERVAL, stale_hours=DTEK_STALE_HOURS,
+                           alert_hours=DTEK_ALERT_HOURS)
         dtek_task = asyncio.create_task(dtek.run(shutdown_event))
         logging.info(f"DTEK schedule enabled for {DTEK_GROUP}")
 
