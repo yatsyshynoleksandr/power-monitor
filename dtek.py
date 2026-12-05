@@ -1,12 +1,14 @@
 """
 DTEK planned outage schedule for one queue (group), posted to Telegram.
 
-Source: a JSON mirror of dtek-krem.com.ua (https://github.com/Baskerville42/outage-data-ua,
+Source: a JSON mirror of dtek-krem.com.ua (https://github.com/uapowerguardkit/outage-data-ua,
 data/kyiv-region.json), polled with ETag. For every date one message is published; when the
 schedule for that date changes, the message is edited silently: the "current" block is replaced
 and a line with the time and the diff is appended to its history. Messages are never deleted.
 Optionally the messages of today and later are pinned (silently) and unpinned once their day is
 over, so in the evening both today's and tomorrow's schedules are on top of the chat.
+If the source fails (HTTP error, bad data) or stops updating for `alert_hours`, one warning is
+sent, and one more when it recovers.
 
 Schedule model: 48 half-hour slots per day, each "0" (power), "1" (no power) or "2" (maybe).
 """
@@ -144,7 +146,7 @@ class DtekWatcher:
                  edit: Callable[[int, str], Awaitable[str]],
                  pin: Optional[Callable[[int], Awaitable[str]]] = None,
                  unpin: Optional[Callable[[int], Awaitable[str]]] = None,
-                 poll_interval: int = 300, stale_hours: float = 2.0,
+                 poll_interval: int = 300, stale_hours: float = 2.0, alert_hours: float = 3.0,
                  now: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self.url = url
         self.group = normalize_group(group)
@@ -157,6 +159,10 @@ class DtekWatcher:
         self._pin_retry_at: dict = {}  # message_id -> earliest next attempt after a failure
         self.poll_interval = poll_interval
         self.stale_hours = stale_hours
+        self.alert_hours = alert_hours  # 0 = no source-health messages
+        self.fail_since: Optional[datetime] = None  # first failed/stale poll of the current streak
+        self.fail_reason: Optional[str] = None
+        self.alerted = False
         self.now = now
         self.etag: Optional[str] = None
         self.source_updated: Optional[datetime] = None
@@ -173,6 +179,10 @@ class DtekWatcher:
                 if d.get("source_updated"):
                     self.source_updated = datetime.fromisoformat(d["source_updated"])
                 self.days = {k: DayState.from_dict(v) for k, v in d.get("days", {}).items()}
+                if d.get("fail_since"):
+                    self.fail_since = datetime.fromisoformat(d["fail_since"])
+                self.fail_reason = d.get("fail_reason")
+                self.alerted = bool(d.get("alerted", False))
         except Exception as e:
             logging.warning(f"DTEK state load failed: {e}")
 
@@ -182,6 +192,9 @@ class DtekWatcher:
                 "etag": self.etag,
                 "source_updated": self.source_updated.isoformat() if self.source_updated else None,
                 "days": {k: v.to_dict() for k, v in sorted(self.days.items())},
+                "fail_since": self.fail_since.isoformat() if self.fail_since else None,
+                "fail_reason": self.fail_reason,
+                "alerted": self.alerted,
             }
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
@@ -349,14 +362,58 @@ class DtekWatcher:
         self.etag = resp.headers.get("ETag")
         await self.apply(resp.json())
 
+    # ---------- source health ----------
+    @staticmethod
+    def describe_error(e: Exception) -> str:
+        if isinstance(e, httpx.HTTPStatusError):
+            return f"HTTP {e.response.status_code}"
+        if isinstance(e, (ValueError, KeyError, TypeError)):
+            return "некоректні дані"
+        return "немає зʼєднання" if isinstance(e, httpx.TransportError) else type(e).__name__
+
+    def _fmt_local(self, t: datetime) -> str:
+        return t.astimezone(self.tz).strftime("%d.%m %H:%M")
+
+    async def check_health(self, error: Optional[Exception] = None):
+        """Track failures; warn once after alert_hours of failures or of a source that stopped
+        updating, and once more on recovery."""
+        now = self.now()
+        reason = None
+        if error is not None:
+            reason = self.describe_error(error)
+        elif self.source_updated and self.alert_hours and \
+                now - self.source_updated > timedelta(hours=self.alert_hours):
+            reason = f"дані не оновлюються з {self._fmt_local(self.source_updated)}"
+        if reason is None:
+            if self.alerted:
+                since = self._fmt_local(self.fail_since) if self.fail_since else "?"
+                await self.send(f"✅ *Графіки ДТЕК знову оновлюються* (збій з {since})")
+            self.fail_since, self.fail_reason, self.alerted = None, None, False
+            return
+        if self.fail_since is None:
+            self.fail_since = now
+        self.fail_reason = reason
+        if self.alert_hours and not self.alerted and now - self.fail_since >= timedelta(hours=self.alert_hours):
+            msg = (f"⚠️ *Джерело графіків ДТЕК недоступне* з {self._fmt_local(self.fail_since)} ({reason}).\n"
+                   f"Графіки й зміни не надходитимуть, моніторинг світла працює.\n`{self.url}`")
+            if await self.send(msg) is not None:
+                self.alerted = True
+
     async def run(self, stop_event):
         import asyncio
         async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
             while not stop_event.is_set():
+                error = None
                 try:
                     await self.poll(client)
                 except Exception as e:
+                    error = e
                     logging.warning(f"DTEK poll failed: {e}")
+                try:
+                    await self.check_health(error)
+                    self.save()
+                except Exception as e:
+                    logging.warning(f"DTEK health check failed: {e}")
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval)
                 except asyncio.TimeoutError:

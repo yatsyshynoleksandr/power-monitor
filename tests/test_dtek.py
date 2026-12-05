@@ -176,6 +176,85 @@ class Pinning(unittest.TestCase):
         self.assertEqual(self.tg.pinned, set())
 
 
+class SourceHealth(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "dtek_state.json")
+        self.tg = FakeTelegram()
+        self.now = datetime(2026, 12, 4, 15, 0, tzinfo=UTC)  # 17:00 Kyiv
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def watcher(self):
+        return dtek.DtekWatcher("https://example/kyiv-region.json", "2.1", self.state, TZ,
+                                self.tg.send, self.tg.edit, alert_hours=3, now=lambda: self.now)
+
+    @staticmethod
+    def http_error(code):
+        req = dtek.httpx.Request("GET", "https://example/kyiv-region.json")
+        return dtek.httpx.HTTPStatusError("x", request=req, response=dtek.httpx.Response(code, request=req))
+
+    def texts(self):
+        return [self.tg.messages[m] for m in self.tg.sent]
+
+    def test_alert_once_after_threshold_and_recovery(self):
+        w = self.watcher()
+        for _ in range(30):  # 2.5h of 404s every 5 min: no alert yet
+            asyncio.run(w.check_health(self.http_error(404)))
+            self.now += timedelta(minutes=5)
+        self.assertEqual(self.tg.sent, [])
+        for _ in range(12):  # passes 3h -> exactly one alert
+            asyncio.run(w.check_health(self.http_error(404)))
+            self.now += timedelta(minutes=5)
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertIn("⚠️ *Джерело графіків ДТЕК недоступне* з 04.12 17:00 (HTTP 404)", self.texts()[0])
+        self.assertIn("`https://example/kyiv-region.json`", self.texts()[0])
+        w.save()
+        w2 = self.watcher()  # restart keeps the streak: no second alert
+        asyncio.run(w2.check_health(self.http_error(404)))
+        self.assertEqual(len(self.tg.sent), 1)
+        asyncio.run(w2.apply(doc({date(2026, 12, 5): hours()}, last_updated=self.now.isoformat())))
+        asyncio.run(w2.check_health(None))
+        self.assertEqual(len(self.tg.sent), 2)
+        self.assertEqual(self.texts()[1], "✅ *Графіки ДТЕК знову оновлюються* (збій з 04.12 17:00)")
+        asyncio.run(w2.check_health(None))
+        self.assertEqual(len(self.tg.sent), 2)
+
+    def test_short_failure_is_silent(self):
+        w = self.watcher()
+        asyncio.run(w.check_health(self.http_error(500)))
+        self.now += timedelta(hours=1)
+        asyncio.run(w.check_health(None))
+        self.now += timedelta(hours=5)
+        asyncio.run(w.check_health(None))
+        self.assertEqual(self.tg.sent, [])
+        self.assertIsNone(w.fail_since)
+
+    def test_source_that_stopped_updating(self):
+        w = self.watcher()
+        asyncio.run(w.apply(doc({date(2026, 12, 5): hours()}, last_updated="2026-12-04T14:00:00Z")))
+        self.now = datetime(2026, 12, 4, 18, 0, tzinfo=UTC)
+        asyncio.run(w.check_health(None))  # stale (4h) -> streak starts now
+        self.assertEqual(self.tg.sent, [])
+        self.now += timedelta(hours=3)
+        asyncio.run(w.check_health(None))
+        self.assertIn("(дані не оновлюються з 04.12 16:00)", self.texts()[0])
+
+    def test_error_descriptions(self):
+        self.assertEqual(dtek.DtekWatcher.describe_error(self.http_error(404)), "HTTP 404")
+        self.assertEqual(dtek.DtekWatcher.describe_error(ValueError("bad json")), "некоректні дані")
+        self.assertEqual(dtek.DtekWatcher.describe_error(dtek.httpx.ConnectError("x")), "немає зʼєднання")
+
+    def test_disabled(self):
+        w = dtek.DtekWatcher("u", "2.1", self.state, TZ, self.tg.send, self.tg.edit, alert_hours=0,
+                             now=lambda: self.now)
+        asyncio.run(w.check_health(self.http_error(404)))
+        self.now += timedelta(days=2)
+        asyncio.run(w.check_health(self.http_error(404)))
+        self.assertEqual(self.tg.sent, [])
+
+
 class Watcher(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

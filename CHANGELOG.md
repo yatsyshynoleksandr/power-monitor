@@ -1,3 +1,14 @@
+### [v1.4.1](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.1) (2026-12-05)
+
+*Add :*
+
+- warn in the chat once when the DTEK schedule source fails or stops updating for
+  `DTEK_ALERT_HOURS` (default 3), and once more when it recovers (state survives restarts)
+
+*Change :*
+
+- docs: the schedule source moved to `uapowerguardkit/outage-data-ua`
+
 ### [v1.4.0](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.0) (2026-11-11)
 
 *Add :*
