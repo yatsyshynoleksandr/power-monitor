@@ -7,14 +7,19 @@ schedule for that date changes, the message is edited silently: the "current" bl
 and a line with the time and the diff is appended to its history. Messages are never deleted.
 Optionally the messages of today and later are pinned (silently) and unpinned once their day is
 over, so in the evening both today's and tomorrow's schedules are on top of the chat.
-If the source fails (HTTP error, bad data) or stops updating for `alert_hours`, one warning is
-sent, and one more when it recovers.
+If the source fails (HTTP error, bad data) or the mirror stops working for `alert_hours`, one
+warning is sent, and one more when it recovers.
+
+Freshness: the mirror commits a region only when its schedule changes, so `lastUpdated` is "last
+change", not "last check". Whether the mirror is alive is taken from its GitHub Actions pipeline
+(time of the last successful run), checked every `health_interval` seconds.
 
 Schedule model: 48 half-hour slots per day, each "0" (power), "1" (no power) or "2" (maybe).
 """
 
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
@@ -30,6 +35,23 @@ HALVES = {
     "maybe": (MAYBE, MAYBE), "mfirst": (MAYBE, ON), "msecond": (ON, MAYBE),
 }
 MAX_TEXT = 4000      # Telegram limit is 4096
+RAW_URL = re.compile(r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/")
+
+
+def default_health_url(source_url: str) -> str:
+    """GitHub API URL of the mirror's latest successful pipeline run, derived from a
+    raw.githubusercontent.com source URL ("" if the source is not on GitHub)."""
+    m = RAW_URL.match(source_url or "")
+    if not m:
+        return ""
+    return f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}/actions/runs?status=success&per_page=1"
+
+
+def parse_last_success(data: dict) -> Optional[datetime]:
+    runs = data.get("workflow_runs") or []
+    if not runs:
+        return None
+    return datetime.fromisoformat(runs[0]["updated_at"].replace("Z", "+00:00")).astimezone(UTC)
 KEEP_DAYS = 14       # how long per-date state is kept (plan vs fact in reports)
 
 
@@ -147,6 +169,7 @@ class DtekWatcher:
                  pin: Optional[Callable[[int], Awaitable[str]]] = None,
                  unpin: Optional[Callable[[int], Awaitable[str]]] = None,
                  poll_interval: int = 300, stale_hours: float = 2.0, alert_hours: float = 3.0,
+                 health_url: Optional[str] = None, health_interval: int = 1800,
                  now: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self.url = url
         self.group = normalize_group(group)
@@ -165,7 +188,12 @@ class DtekWatcher:
         self.alerted = False
         self.now = now
         self.etag: Optional[str] = None
-        self.source_updated: Optional[datetime] = None
+        self.source_updated: Optional[datetime] = None  # last schedule change in the mirror
+        self.health_url = default_health_url(url) if health_url is None else health_url
+        self.health_interval = health_interval
+        self.mirror_ok_at: Optional[datetime] = None  # last successful mirror pipeline run
+        self._health_checked_at: Optional[datetime] = None
+        self._health_etag: Optional[str] = None
         self.days: dict = {}  # "YYYY-MM-DD" -> DayState
         self._missing_group_logged = False
         self._load()
@@ -178,6 +206,8 @@ class DtekWatcher:
                 self.etag = d.get("etag")
                 if d.get("source_updated"):
                     self.source_updated = datetime.fromisoformat(d["source_updated"])
+                if d.get("mirror_ok_at"):
+                    self.mirror_ok_at = datetime.fromisoformat(d["mirror_ok_at"])
                 self.days = {k: DayState.from_dict(v) for k, v in d.get("days", {}).items()}
                 if d.get("fail_since"):
                     self.fail_since = datetime.fromisoformat(d["fail_since"])
@@ -191,6 +221,7 @@ class DtekWatcher:
             data = {
                 "etag": self.etag,
                 "source_updated": self.source_updated.isoformat() if self.source_updated else None,
+                "mirror_ok_at": self.mirror_ok_at.isoformat() if self.mirror_ok_at else None,
                 "days": {k: v.to_dict() for k, v in sorted(self.days.items())},
                 "fail_since": self.fail_since.isoformat() if self.fail_since else None,
                 "fail_reason": self.fail_reason,
@@ -207,10 +238,15 @@ class DtekWatcher:
     def today(self) -> date:
         return self.now().astimezone(self.tz).date()
 
+    def mirror_down_for(self) -> Optional[timedelta]:
+        """How long the mirror has had no successful run (None = unknown / not checked)."""
+        if not self.health_url or self.mirror_ok_at is None:
+            return None
+        return self.now() - self.mirror_ok_at
+
     def is_stale(self) -> bool:
-        if self.source_updated is None:
-            return False
-        return (self.now() - self.source_updated) > timedelta(hours=self.stale_hours)
+        down = self.mirror_down_for()
+        return down is not None and down > timedelta(hours=self.stale_hours)
 
     def planned(self, d: date) -> Optional[tuple]:
         """(off_minutes, maybe_minutes) of the last known schedule for date d, or None."""
@@ -232,8 +268,8 @@ class DtekWatcher:
                 total += f" (+ можливо {fmt_minutes(day.slots.count(MAYBE) * 30)})"
             lines.append(total)
         if self.is_stale() and d >= self.today():
-            upd = self.source_updated.astimezone(self.tz)
-            lines.append(f"⚠️ Дані могли застаріти (джерело оновлювалось {upd:%d.%m %H:%M})")
+            lines.append(f"⚠️ Дані могли застаріти (дзеркало графіків не працює з "
+                         f"{self._fmt_local(self.mirror_ok_at)})")
         history = list(day.history)
         while True:
             text = "\n".join(lines + ["", "📝 *Історія:*"] + [f"• {h}" for h in history])
@@ -374,16 +410,41 @@ class DtekWatcher:
     def _fmt_local(self, t: datetime) -> str:
         return t.astimezone(self.tz).strftime("%d.%m %H:%M")
 
-    async def check_health(self, error: Optional[Exception] = None):
-        """Track failures; warn once after alert_hours of failures or of a source that stopped
-        updating, and once more on recovery."""
+    async def refresh_mirror_health(self, client: httpx.AsyncClient):
+        """Every health_interval: time of the mirror's last successful pipeline run. Failures of
+        this check itself are only logged (they say nothing about the mirror)."""
+        if not self.health_url:
+            return
         now = self.now()
-        reason = None
+        if self._health_checked_at and now - self._health_checked_at < timedelta(seconds=self.health_interval):
+            return
+        self._health_checked_at = now
+        try:
+            headers = {"Accept": "application/vnd.github+json"}
+            if self._health_etag:
+                headers["If-None-Match"] = self._health_etag
+            resp = await client.get(self.health_url, headers=headers)
+            if resp.status_code == 304:
+                return
+            resp.raise_for_status()
+            self._health_etag = resp.headers.get("ETag")
+            ok_at = parse_last_success(resp.json())
+            if ok_at:
+                self.mirror_ok_at = ok_at
+        except Exception as e:
+            logging.warning(f"DTEK mirror health check failed: {e}")
+
+    async def check_health(self, error: Optional[Exception] = None):
+        """Track failures; warn once after alert_hours of fetch failures or of a mirror with no
+        successful run, and once more on recovery."""
+        now = self.now()
+        reason, started = None, now
+        down = self.mirror_down_for()
         if error is not None:
             reason = self.describe_error(error)
-        elif self.source_updated and self.alert_hours and \
-                now - self.source_updated > timedelta(hours=self.alert_hours):
-            reason = f"дані не оновлюються з {self._fmt_local(self.source_updated)}"
+        elif self.alert_hours and down is not None and down > timedelta(hours=self.alert_hours):
+            reason = f"дзеркало графіків не працює з {self._fmt_local(self.mirror_ok_at)}"
+            started = self.mirror_ok_at
         if reason is None:
             if self.alerted:
                 since = self._fmt_local(self.fail_since) if self.fail_since else "?"
@@ -391,7 +452,7 @@ class DtekWatcher:
             self.fail_since, self.fail_reason, self.alerted = None, None, False
             return
         if self.fail_since is None:
-            self.fail_since = now
+            self.fail_since = started
         self.fail_reason = reason
         if self.alert_hours and not self.alerted and now - self.fail_since >= timedelta(hours=self.alert_hours):
             msg = (f"⚠️ *Джерело графіків ДТЕК недоступне* з {self._fmt_local(self.fail_since)} ({reason}).\n"
@@ -409,6 +470,7 @@ class DtekWatcher:
                 except Exception as e:
                     error = e
                     logging.warning(f"DTEK poll failed: {e}")
+                await self.refresh_mirror_health(client)
                 try:
                     await self.check_health(error)
                     self.save()

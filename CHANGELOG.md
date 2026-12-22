@@ -1,3 +1,12 @@
+### [v1.4.2](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.2) (2026-12-22)
+
+*Fix :*
+
+- false "⚠️ Дані могли застаріти" / source alerts: the mirror now commits a region only when its
+  schedule changes, so `lastUpdated` means "last change". Freshness is now the time of the mirror's
+  last successful GitHub Actions run (checked every 30 min, `DTEK_HEALTH_URL`, derived from
+  `DTEK_SOURCE_URL` by default); a failing health check itself is only logged
+
 ### [v1.4.1](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.1) (2026-12-05)
 
 *Add :*
