@@ -11,8 +11,10 @@ If the source fails (HTTP error, bad data) or the mirror stops working for `aler
 warning is sent, and one more when it recovers.
 
 Freshness: the mirror commits a region only when its schedule changes, so `lastUpdated` is "last
-change", not "last check". Whether the mirror is alive is taken from its GitHub Actions pipeline
-(time of the last successful run), checked every `health_interval` seconds.
+change", not "last check". Whether the mirror is alive is taken from its GitHub Actions pipeline,
+checked every `health_interval` seconds: the last run that processed OUR region. The conclusion of
+the whole run is useless for that: one broken region marks it as failed, while the rest of the
+regions are still published.
 
 Schedule model: 48 half-hour slots per day, each "0" (power), "1" (no power) or "2" (maybe).
 """
@@ -39,19 +41,40 @@ RAW_URL = re.compile(r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/")
 
 
 def default_health_url(source_url: str) -> str:
-    """GitHub API URL of the mirror's latest successful pipeline run, derived from a
+    """GitHub API URL of the mirror's latest finished pipeline runs, derived from a
     raw.githubusercontent.com source URL ("" if the source is not on GitHub)."""
     m = RAW_URL.match(source_url or "")
     if not m:
         return ""
-    return f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}/actions/runs?status=success&per_page=1"
+    return (f"https://api.github.com/repos/{m.group(1)}/{m.group(2)}/actions/workflows/scheduled.yml/runs"
+            f"?status=completed&per_page={HEALTH_RUNS}")
 
 
-def parse_last_success(data: dict) -> Optional[datetime]:
-    runs = data.get("workflow_runs") or []
-    if not runs:
-        return None
-    return datetime.fromisoformat(runs[0]["updated_at"].replace("Z", "+00:00")).astimezone(UTC)
+def region_published(jobs: list, region: str) -> bool:
+    """Did this pipeline run process `region` and get through the steps shared by all regions?
+
+    Job names: "<region> / Fetch and parse", "Render <region>", anything else is shared (tests,
+    planning, commit). Failures of other regions are ignored."""
+    fetched = False
+    for job in jobs:
+        name, result = job.get("name") or "", job.get("conclusion")
+        if " / " in name:
+            if name.split(" / ")[0] == region:
+                if result != "success":
+                    return False
+                fetched = True
+        elif name.startswith("Render ") and name != f"Render {region}":
+            continue
+        elif result not in ("success", "skipped"):
+            return False
+    return fetched
+
+
+def parse_time(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+
+
+HEALTH_RUNS = 5      # mirror runs looked at per check (GitHub allows 60 anonymous requests/hour)
 KEEP_DAYS = 14       # how long per-date state is kept (plan vs fact in reports)
 
 
@@ -191,7 +214,9 @@ class DtekWatcher:
         self.source_updated: Optional[datetime] = None  # last schedule change in the mirror
         self.health_url = default_health_url(url) if health_url is None else health_url
         self.health_interval = health_interval
-        self.mirror_ok_at: Optional[datetime] = None  # last successful mirror pipeline run
+        self.region = Path(url).stem  # ".../data/kyiv-region.json" -> "kyiv-region"
+        self.mirror_ok_at: Optional[datetime] = None  # last mirror run that processed our region
+        self.mirror_checked_at: Optional[datetime] = None  # last health check that got an answer
         self._health_checked_at: Optional[datetime] = None
         self._health_etag: Optional[str] = None
         self.days: dict = {}  # "YYYY-MM-DD" -> DayState
@@ -208,6 +233,8 @@ class DtekWatcher:
                     self.source_updated = datetime.fromisoformat(d["source_updated"])
                 if d.get("mirror_ok_at"):
                     self.mirror_ok_at = datetime.fromisoformat(d["mirror_ok_at"])
+                if d.get("mirror_checked_at"):
+                    self.mirror_checked_at = datetime.fromisoformat(d["mirror_checked_at"])
                 self.days = {k: DayState.from_dict(v) for k, v in d.get("days", {}).items()}
                 if d.get("fail_since"):
                     self.fail_since = datetime.fromisoformat(d["fail_since"])
@@ -222,6 +249,7 @@ class DtekWatcher:
                 "etag": self.etag,
                 "source_updated": self.source_updated.isoformat() if self.source_updated else None,
                 "mirror_ok_at": self.mirror_ok_at.isoformat() if self.mirror_ok_at else None,
+                "mirror_checked_at": self.mirror_checked_at.isoformat() if self.mirror_checked_at else None,
                 "days": {k: v.to_dict() for k, v in sorted(self.days.items())},
                 "fail_since": self.fail_since.isoformat() if self.fail_since else None,
                 "fail_reason": self.fail_reason,
@@ -238,11 +266,17 @@ class DtekWatcher:
     def today(self) -> date:
         return self.now().astimezone(self.tz).date()
 
+    def mirror_alive_at(self) -> Optional[datetime]:
+        """Last proof that the mirror works: a good pipeline run or a newly published schedule."""
+        return max((t for t in (self.mirror_ok_at, self.source_updated) if t), default=None)
+
     def mirror_down_for(self) -> Optional[timedelta]:
-        """How long the mirror has had no successful run (None = unknown / not checked)."""
-        if not self.health_url or self.mirror_ok_at is None:
+        """How long the mirror had been down at the last health check that got an answer (None =
+        unknown). Not counted up to now: if GitHub doesn't answer, we know nothing new."""
+        alive_at = self.mirror_alive_at()
+        if not self.health_url or self.mirror_checked_at is None or alive_at is None:
             return None
-        return self.now() - self.mirror_ok_at
+        return self.mirror_checked_at - alive_at
 
     def is_stale(self) -> bool:
         down = self.mirror_down_for()
@@ -269,7 +303,7 @@ class DtekWatcher:
             lines.append(total)
         if self.is_stale() and d >= self.today():
             lines.append(f"⚠️ Дані могли застаріти (дзеркало графіків не працює з "
-                         f"{self._fmt_local(self.mirror_ok_at)})")
+                         f"{self._fmt_local(self.mirror_alive_at())})")
         history = list(day.history)
         while True:
             text = "\n".join(lines + ["", "📝 *Історія:*"] + [f"• {h}" for h in history])
@@ -411,8 +445,8 @@ class DtekWatcher:
         return t.astimezone(self.tz).strftime("%d.%m %H:%M")
 
     async def refresh_mirror_health(self, client: httpx.AsyncClient):
-        """Every health_interval: time of the mirror's last successful pipeline run. Failures of
-        this check itself are only logged (they say nothing about the mirror)."""
+        """Every health_interval: time of the mirror's last run that processed our region. Failures
+        of this check itself are only logged (they say nothing about the mirror)."""
         if not self.health_url:
             return
         now = self.now()
@@ -424,27 +458,34 @@ class DtekWatcher:
             if self._health_etag:
                 headers["If-None-Match"] = self._health_etag
             resp = await client.get(self.health_url, headers=headers)
-            if resp.status_code == 304:
-                return
-            resp.raise_for_status()
-            self._health_etag = resp.headers.get("ETag")
-            ok_at = parse_last_success(resp.json())
-            if ok_at:
-                self.mirror_ok_at = ok_at
+            if resp.status_code != 304:
+                resp.raise_for_status()
+                for run in resp.json().get("workflow_runs") or []:  # newest first
+                    finished = parse_time(run["updated_at"])
+                    if self.mirror_ok_at and finished <= self.mirror_ok_at:
+                        break
+                    jobs = await client.get(run["jobs_url"], params={"per_page": 100},
+                                            headers={"Accept": "application/vnd.github+json"})
+                    jobs.raise_for_status()
+                    if region_published(jobs.json().get("jobs") or [], self.region):
+                        self.mirror_ok_at = finished
+                        break
+                self._health_etag = resp.headers.get("ETag")
+            self.mirror_checked_at = now
         except Exception as e:
             logging.warning(f"DTEK mirror health check failed: {e}")
 
     async def check_health(self, error: Optional[Exception] = None):
-        """Track failures; warn once after alert_hours of fetch failures or of a mirror with no
-        successful run, and once more on recovery."""
+        """Track failures; warn once after alert_hours of fetch failures or of a mirror that
+        doesn't process our region, and once more on recovery."""
         now = self.now()
         reason, started = None, now
         down = self.mirror_down_for()
         if error is not None:
             reason = self.describe_error(error)
         elif self.alert_hours and down is not None and down > timedelta(hours=self.alert_hours):
-            reason = f"дзеркало графіків не працює з {self._fmt_local(self.mirror_ok_at)}"
-            started = self.mirror_ok_at
+            reason = f"дзеркало графіків не працює з {self._fmt_local(self.mirror_alive_at())}"
+            started = self.mirror_alive_at()
         if reason is None:
             if self.alerted:
                 since = self._fmt_local(self.fail_since) if self.fail_since else "?"
