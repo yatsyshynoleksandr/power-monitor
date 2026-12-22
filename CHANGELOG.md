@@ -1,3 +1,13 @@
+### [v1.4.3](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.3) (2026-12-22)
+
+*Fix :*
+
+- false "⚠️ Дані могли застаріти" / source alerts: one failing region marks the mirror's whole
+  pipeline run as failed, although the other regions are still published. Now the result of our
+  region's own job is checked (`DTEK_HEALTH_URL` is a list of finished runs), and a newly published
+  schedule also proves that the mirror is alive
+- an unavailable GitHub API for `DTEK_STALE_HOURS`+ no longer looks like a dead mirror
+
 ### [v1.4.2](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.2) (2026-12-22)
 
 *Fix :*
