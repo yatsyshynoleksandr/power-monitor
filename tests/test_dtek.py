@@ -188,7 +188,8 @@ class SourceHealth(unittest.TestCase):
 
     def watcher(self):
         return dtek.DtekWatcher("https://example/kyiv-region.json", "2.1", self.state, TZ,
-                                self.tg.send, self.tg.edit, alert_hours=3, now=lambda: self.now)
+                                self.tg.send, self.tg.edit, alert_hours=3,
+                                health_url="https://api.github.com/x", now=lambda: self.now)
 
     @staticmethod
     def http_error(code):
@@ -231,15 +232,78 @@ class SourceHealth(unittest.TestCase):
         self.assertEqual(self.tg.sent, [])
         self.assertIsNone(w.fail_since)
 
-    def test_source_that_stopped_updating(self):
+    def test_unchanged_schedule_is_not_stale(self):
+        """The mirror commits only on changes: an old lastUpdated with a live mirror is fine."""
         w = self.watcher()
-        asyncio.run(w.apply(doc({date(2026, 12, 5): hours()}, last_updated="2026-12-04T14:00:00Z")))
-        self.now = datetime(2026, 12, 4, 18, 0, tzinfo=UTC)
-        asyncio.run(w.check_health(None))  # stale (4h) -> streak starts now
-        self.assertEqual(self.tg.sent, [])
-        self.now += timedelta(hours=3)
+        asyncio.run(w.apply(doc({date(2026, 12, 5): hours(h10="no")}, last_updated="2026-12-04T08:31:00Z")))
+        w.mirror_ok_at = self.now - timedelta(minutes=5)
+        self.now += timedelta(hours=8)
+        w.mirror_ok_at = self.now - timedelta(minutes=3)
         asyncio.run(w.check_health(None))
-        self.assertIn("(дані не оновлюються з 04.12 16:00)", self.texts()[0])
+        asyncio.run(w.sync_messages())
+        self.assertEqual([t for t in self.texts() if "⚠️" in t], [])
+
+    def test_mirror_down(self):
+        w = self.watcher()
+        asyncio.run(w.apply(doc({date(2026, 12, 5): hours(h10="no")})))
+        w.mirror_ok_at = datetime(2026, 12, 4, 14, 0, tzinfo=UTC)  # 16:00 Kyiv
+        self.now = datetime(2026, 12, 4, 16, 30, tzinfo=UTC)       # 2.5h: note, no alert yet
+        asyncio.run(w.check_health(None))
+        asyncio.run(w.sync_messages())
+        self.assertIn("⚠️ Дані могли застаріти (дзеркало графіків не працює з 04.12 16:00)",
+                      self.tg.messages[self.tg.sent[0]])
+        self.assertEqual(len(self.tg.sent), 1)
+        self.now = datetime(2026, 12, 4, 17, 1, tzinfo=UTC)        # >3h since the last good run
+        asyncio.run(w.check_health(None))
+        self.assertEqual(len(self.tg.sent), 2)
+        self.assertIn("з 04.12 16:00 (дзеркало графіків не працює з 04.12 16:00)", self.texts()[1])
+        w.mirror_ok_at = self.now                                   # recovered
+        asyncio.run(w.check_health(None))
+        asyncio.run(w.sync_messages())
+        self.assertEqual(self.texts()[2], "✅ *Графіки ДТЕК знову оновлюються* (збій з 04.12 16:00)")
+        self.assertNotIn("⚠️", self.tg.messages[self.tg.sent[0]])
+
+    def test_refresh_mirror_health(self):
+        calls = []
+
+        def handler(request):
+            calls.append(request)
+            if request.headers.get("If-None-Match") == "e1":
+                return dtek.httpx.Response(304)
+            return dtek.httpx.Response(200, headers={"ETag": "e1"}, json={"workflow_runs": [
+                {"updated_at": "2026-12-04T14:55:00Z", "conclusion": "success"}]})
+
+        w = self.watcher()
+        w.health_url = "https://api.github.com/repos/o/r/actions/runs?status=success&per_page=1"
+
+        async def go():
+            async with dtek.httpx.AsyncClient(transport=dtek.httpx.MockTransport(handler)) as c:
+                await w.refresh_mirror_health(c)
+                await w.refresh_mirror_health(c)          # throttled: no request
+                self.now += timedelta(minutes=31)
+                await w.refresh_mirror_health(c)          # 304 keeps the value
+        asyncio.run(go())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(w.mirror_ok_at, datetime(2026, 12, 4, 14, 55, tzinfo=UTC))
+
+    def test_health_check_failure_is_not_a_mirror_failure(self):
+        def handler(request):
+            return dtek.httpx.Response(403, json={"message": "rate limit"})
+        w = self.watcher()
+        w.health_url = "https://api.github.com/x"
+        w.mirror_ok_at = self.now
+
+        async def go():
+            async with dtek.httpx.AsyncClient(transport=dtek.httpx.MockTransport(handler)) as c:
+                await w.refresh_mirror_health(c)
+        asyncio.run(go())
+        self.assertEqual(w.mirror_ok_at, self.now)
+
+    def test_default_health_url(self):
+        self.assertEqual(
+            dtek.default_health_url("https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"),
+            "https://api.github.com/repos/uapowerguardkit/outage-data-ua/actions/runs?status=success&per_page=1")
+        self.assertEqual(dtek.default_health_url("https://example.com/x.json"), "")
 
     def test_error_descriptions(self):
         self.assertEqual(dtek.DtekWatcher.describe_error(self.http_error(404)), "HTTP 404")
@@ -353,14 +417,17 @@ class Watcher(unittest.TestCase):
         asyncio.run(w.sync_messages())
         self.assertIn("03:00–05:00", self.tg.messages[self.tg.sent[0]])
 
-    def test_stale_note(self):
+    def test_stale_note_only_when_mirror_is_down(self):
         w = self.watcher()
+        w.health_url = "https://api.github.com/x"
         d = date(2026, 11, 10)
         self.run_apply(w, doc({d: hours(h4="no")}))
         self.assertNotIn("⚠️", self.tg.messages[self.tg.sent[0]])
+        w.mirror_ok_at = self.now
         self.now += timedelta(hours=3)
         asyncio.run(w.sync_messages())
-        self.assertIn("⚠️ Дані могли застаріти (джерело оновлювалось 09.11 18:45)", self.tg.messages[self.tg.sent[0]])
+        self.assertIn("⚠️ Дані могли застаріти (дзеркало графіків не працює з 09.11 18:50)",
+                      self.tg.messages[self.tg.sent[0]])
 
     def test_long_history_is_folded(self):
         w = self.watcher()
