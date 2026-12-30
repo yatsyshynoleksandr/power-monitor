@@ -571,6 +571,65 @@ class BackupSource(unittest.TestCase):
         self.assertIn(dtek.EMERGENCY, self.tg.messages[m_today])
         self.assertEqual(self.tg.edits, [])
 
+    def step(self, w, emergency, hour, *days, hrs=None):
+        """Apply a document published at hour:00 UTC; returns today's message or None."""
+        d = self.backup_doc(emergency, *days)
+        d["lastUpdated"] = f"{self.now:%Y-%m-%d}T{hour:02d}:00:00Z"
+        if hrs is not None:
+            for groups in d["fact"]["data"].values():
+                groups["GPV2.1"] = hrs
+        asyncio.run(w.apply(d))
+        return self.tg.messages[self.tg.sent[-1]] if self.tg.sent else None
+
+    def test_emergency_start_and_end_are_in_history(self):
+        w = self.watcher()
+        self.step(w, False, 12)
+        self.step(w, True, 13)
+        self.step(w, True, 14)   # no duplicate
+        self.step(w, None, 15)   # uncertain: not an end
+        w = self.watcher()       # restart keeps the open emergency
+        self.step(w, True, 16)
+        text = self.step(w, False, 17)
+        self.assertEqual(text.split("📝 *Історія:*\n")[1].split("\n"), [
+            "• 09.11 14:00 — опубліковано: 19:00–20:00",
+            "• 09.11 15:00 — 🚨 екстрені відключення",
+            "• 09.11 19:00 — ✅ екстрені відключення скасовано"])
+        self.assertIn("• 09.11 20:00 — 🚨 екстрені відключення", self.step(w, True, 18))  # started again
+        self.assertEqual(len(self.tg.sent), 1)
+
+    def test_uncertain_is_not_in_history(self):
+        w = self.watcher()
+        self.step(w, None, 13)
+        self.assertNotIn("екстрені", self.step(w, False, 14))
+
+    def test_emergency_on_a_day_without_planned_outages_is_published(self):
+        w = self.watcher()
+        self.assertIsNone(self.step(w, False, 12, hrs=hours()))
+        self.assertIsNone(self.step(w, None, 13, hrs=hours()))
+        text = self.step(w, True, 14, hrs=hours())
+        self.assertIn(dtek.EMERGENCY, text)
+        self.assertIn("✅ Відключень не заплановано", text)
+        self.assertIn("• 09.11 16:00 — 🚨 екстрені відключення", text)
+        text = self.step(w, False, 15, hrs=hours(h20="no"))
+        self.assertIn("• 09.11 17:00 — ➕ 19:00–20:00\n• 09.11 17:00 — ✅ екстрені відключення скасовано", text)
+        self.assertEqual(len(self.tg.sent), 1)
+
+    def test_emergency_is_logged_only_for_today(self):
+        w = self.watcher()
+        self.step(w, True, 14, self.today, self.tomorrow)
+        m_today, m_tomorrow = self.tg.sent
+        self.assertNotIn("🚨", self.tg.messages[m_tomorrow])
+        yesterday = self.tg.messages[m_today]
+        self.now = datetime(2026, 11, 10, 6, 0, tzinfo=UTC)  # it goes on after midnight
+        self.step(w, True, 5, self.tomorrow)
+        self.assertIn("• 10.11 07:00 — 🚨 екстрені відключення", self.tg.messages[m_tomorrow])
+        self.assertEqual(self.tg.messages[m_today], yesterday)
+
+    def test_emergency_without_a_schedule_for_today_is_not_an_error(self):
+        w = self.watcher()
+        self.step(w, True, 14, self.tomorrow)
+        self.assertNotIn("🚨", self.tg.messages[self.tg.sent[0]])
+
     def test_etag_is_saved_only_after_successful_apply(self):
         seen = []
 
