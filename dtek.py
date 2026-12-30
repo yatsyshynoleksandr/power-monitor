@@ -75,8 +75,8 @@ def parse_time(value: str) -> datetime:
 
 
 HEALTH_RUNS = 5      # mirror runs looked at per check (GitHub allows 60 anonymous requests/hour)
-STATE_FORMAT = 3     # bump when the document has to be re-read after an upgrade (drops the saved ETag)
-EMERGENCY = "🚨 *Екстрені відключення:* плановий графік не діє"
+STATE_FORMAT = 4     # bump when the document has to be re-read after an upgrade (drops the saved ETag)
+EMERGENCY = "🚨 *Екстрені відключення:* плановий графік може не діяти"
 UNCERTAIN = "⚠️ Можливі екстрені відключення, графік може не діяти"
 KEEP_DAYS = 14       # how long per-date state is kept (plan vs fact in reports)
 

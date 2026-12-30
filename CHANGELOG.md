@@ -1,3 +1,10 @@
+### [v1.4.6](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.6) (2026-12-30)
+
+*Change :*
+
+- the emergency outage warning now says that the planned schedule may not apply. Emergency outages do
+  not always cancel it
+
 ### [v1.4.5](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.5) (2026-12-30)
 
 *Add :*
