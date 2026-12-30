@@ -1,3 +1,18 @@
+### [v1.4.4](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.4) (2026-12-30)
+
+*Add :*
+
+- today's schedule shows a warning about emergency outages when the mirror reports them from its
+  backup source
+
+*Fix :*
+
+- the schedule is published when the mirror uses its backup source. This source has no DTEK update
+  time, so `lastUpdated` is used
+- the `ETag` is saved only after the schedule is processed. Before, a processing error was hidden by
+  the next `304` response
+- the `ETag` saved by an older version is dropped, so the schedule is read again after the upgrade
+
 ### [v1.4.3](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.3) (2026-12-22)
 
 *Fix :*

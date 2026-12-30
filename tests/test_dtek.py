@@ -1,5 +1,6 @@
 """Tests for the DTEK schedule watcher. Run: python -m unittest discover -s tests"""
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -507,6 +508,100 @@ class Watcher(unittest.TestCase):
         w = self.watcher()
         self.run_apply(w, doc({date(2026, 11, 10): hours(h4="no")}, group="GPV9.9"))
         self.assertEqual(self.tg.sent, [])
+
+
+class BackupSource(unittest.TestCase):
+    """The mirror's backup source: no DTEK update time, emergency flags in `meta`."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = os.path.join(self.tmp.name, "dtek_state.json")
+        self.tg = FakeTelegram()
+        self.now = datetime(2026, 11, 9, 16, 50, tzinfo=UTC)  # 18:50 Kyiv
+        self.today, self.tomorrow = date(2026, 11, 9), date(2026, 11, 10)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def watcher(self):
+        return dtek.DtekWatcher("http://x", "2.1", self.state, TZ, self.tg.send, self.tg.edit,
+                                now=lambda: self.now)
+
+    def backup_doc(self, emergency, *days):
+        d = doc({day: hours(h20="no") for day in days or (self.today,)}, update=None)
+        d["meta"] = {"fallback": True, "emergency": emergency}
+        return d
+
+    def poll(self, w, handler):
+        async def go():
+            async with dtek.httpx.AsyncClient(transport=dtek.httpx.MockTransport(handler)) as c:
+                await w.poll(c)
+        asyncio.run(go())
+
+    def test_missing_update_time_falls_back_to_last_updated(self):
+        w = self.watcher()
+        asyncio.run(w.apply(self.backup_doc(False)))
+        self.assertEqual(len(self.tg.sent), 1)
+        # lastUpdated is 16:45 UTC; the current time is 18:50 Kyiv
+        self.assertIn("• 09.11 18:45 — опубліковано: 19:00–20:00", self.tg.messages[self.tg.sent[0]])
+
+    def test_emergency_flags(self):
+        w = self.watcher()
+        for emergency, note in ((True, dtek.EMERGENCY), (None, dtek.UNCERTAIN), (False, None)):
+            with self.subTest(emergency=emergency):
+                asyncio.run(w.apply(self.backup_doc(emergency)))
+                text = self.tg.messages[self.tg.sent[0]]
+                for known in (dtek.EMERGENCY, dtek.UNCERTAIN):
+                    self.assertEqual(known in text, known == note)
+        self.assertEqual(len(self.tg.sent), 1)  # the same message is edited
+
+    def test_no_note_from_the_main_source(self):
+        self.assertIsNone(dtek.emergency_note({}))
+        self.assertIsNone(dtek.emergency_note({"fallback": False, "emergency": None}))
+
+    def test_note_is_only_for_today_and_survives_restart(self):
+        asyncio.run(self.watcher().apply(self.backup_doc(True, self.today, self.tomorrow)))
+        m_today, m_tomorrow = self.tg.sent
+        self.assertIn(dtek.EMERGENCY, self.tg.messages[m_today])
+        self.assertNotIn(dtek.EMERGENCY, self.tg.messages[m_tomorrow])
+
+        w = self.watcher()  # restart: the note comes from the state file
+        self.assertEqual(w.note, dtek.EMERGENCY)
+        asyncio.run(w.sync_messages())
+        self.assertIn(dtek.EMERGENCY, self.tg.messages[m_today])
+        self.assertEqual(self.tg.edits, [])
+
+    def test_etag_is_saved_only_after_successful_apply(self):
+        seen = []
+
+        def handler(body):
+            def respond(request):
+                seen.append(request.headers.get("If-None-Match"))
+                return dtek.httpx.Response(200, headers={"ETag": '"v1"'}, json=body)
+            return respond
+
+        w = self.watcher()
+        with self.assertRaises(ValueError):
+            self.poll(w, handler({"fact": {"data": {"not-a-timestamp": {}}}}))
+        self.assertIsNone(w.etag)
+        self.poll(w, handler(self.backup_doc(False)))  # fetched again without If-None-Match
+        self.assertEqual(seen, [None, None])
+        self.assertEqual(w.etag, '"v1"')
+        self.assertEqual(self.watcher().etag, '"v1"')  # saved to the state file
+
+    def test_etag_from_an_older_state_format_is_dropped(self):
+        w = self.watcher()
+        asyncio.run(w.apply(self.backup_doc(False)))
+        w.etag = '"old"'
+        w.save()
+        self.assertEqual(self.watcher().etag, '"old"')
+        path = Path(self.state)
+        state = json.loads(path.read_text())
+        del state["format"]  # as written by v1.4.3
+        path.write_text(json.dumps(state))
+        w2 = self.watcher()
+        self.assertIsNone(w2.etag)
+        self.assertEqual(w2.days[self.today.isoformat()].message_id, self.tg.sent[0])  # the rest is kept
 
 
 if __name__ == "__main__":

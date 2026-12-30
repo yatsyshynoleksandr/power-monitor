@@ -75,6 +75,9 @@ def parse_time(value: str) -> datetime:
 
 
 HEALTH_RUNS = 5      # mirror runs looked at per check (GitHub allows 60 anonymous requests/hour)
+STATE_FORMAT = 2     # bump when the document has to be re-read after an upgrade (drops the saved ETag)
+EMERGENCY = "🚨 *Екстрені відключення:* плановий графік не діє"
+UNCERTAIN = "⚠️ Можливі екстрені відключення, графік може не діяти"
 KEEP_DAYS = 14       # how long per-date state is kept (plan vs fact in reports)
 
 
@@ -86,6 +89,16 @@ def normalize_group(group: str) -> str:
 
 def group_label(group: str) -> str:
     return f"черга {group[3:]}"
+
+
+def emergency_note(meta: dict) -> Optional[str]:
+    """Warning for today's schedule. The mirror sets these flags when it uses its backup source:
+    `emergency` is true, false or null (partial, or its sources contradict each other)."""
+    if meta.get("emergency") is True:
+        return EMERGENCY
+    if meta.get("fallback") and meta.get("emergency") is None:
+        return UNCERTAIN
+    return None
 
 
 def slots_from_hours(hours: dict) -> str:
@@ -219,6 +232,7 @@ class DtekWatcher:
         self.mirror_checked_at: Optional[datetime] = None  # last health check that got an answer
         self._health_checked_at: Optional[datetime] = None
         self._health_etag: Optional[str] = None
+        self.note: Optional[str] = None  # emergency warning shown in today's message
         self.days: dict = {}  # "YYYY-MM-DD" -> DayState
         self._missing_group_logged = False
         self._load()
@@ -228,7 +242,9 @@ class DtekWatcher:
         try:
             if self.path.exists():
                 d = json.loads(self.path.read_text())
-                self.etag = d.get("etag")
+                if d.get("format") == STATE_FORMAT:
+                    self.etag = d.get("etag")
+                self.note = d.get("note")
                 if d.get("source_updated"):
                     self.source_updated = datetime.fromisoformat(d["source_updated"])
                 if d.get("mirror_ok_at"):
@@ -246,7 +262,9 @@ class DtekWatcher:
     def save(self):
         try:
             data = {
+                "format": STATE_FORMAT,
                 "etag": self.etag,
+                "note": self.note,
                 "source_updated": self.source_updated.isoformat() if self.source_updated else None,
                 "mirror_ok_at": self.mirror_ok_at.isoformat() if self.mirror_ok_at else None,
                 "mirror_checked_at": self.mirror_checked_at.isoformat() if self.mirror_checked_at else None,
@@ -291,6 +309,8 @@ class DtekWatcher:
 
     def render(self, d: date, day: DayState) -> str:
         lines = [f"📅 *Графік на {d:%d.%m} ({WEEKDAYS[d.weekday()]})* · {group_label(self.group)}", ""]
+        if self.note and d == self.today():
+            lines += [self.note, ""]
         off, maybe = intervals(day.slots, OFF), intervals(day.slots, MAYBE)
         if not off and not maybe:
             lines.append("✅ Відключень не заплановано")
@@ -319,12 +339,14 @@ class DtekWatcher:
         fact = data.get("fact") or {}
         when = None
         try:
-            when = datetime.strptime(fact.get("update", ""), "%d.%m.%Y %H:%M").replace(tzinfo=self.tz)
+            # null when the mirror uses its backup source
+            when = datetime.strptime(fact.get("update") or "", "%d.%m.%Y %H:%M").replace(tzinfo=self.tz)
         except ValueError:
             pass
         try:
             src = datetime.fromisoformat(data["lastUpdated"].replace("Z", "+00:00"))
             self.source_updated = src.astimezone(UTC)
+            when = when or self.source_updated
         except Exception:
             pass
         schedules = {}
@@ -342,6 +364,7 @@ class DtekWatcher:
     async def apply(self, data: dict):
         """Process a fresh copy of the source document."""
         schedules, when = self._parse(data)
+        self.note = emergency_note(data.get("meta") or {})
         now_local = self.now().astimezone(self.tz)
         stamp = (when or now_local).astimezone(self.tz).strftime("%d.%m %H:%M")
         today = self.today()
@@ -429,8 +452,10 @@ class DtekWatcher:
             self.save()
             return
         resp.raise_for_status()
-        self.etag = resp.headers.get("ETag")
         await self.apply(resp.json())
+        # Only after success: otherwise the next poll gets 304 and the failure is hidden.
+        self.etag = resp.headers.get("ETag")
+        self.save()
 
     # ---------- source health ----------
     @staticmethod
