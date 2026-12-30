@@ -1,3 +1,10 @@
+### [v1.4.5](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.5) (2026-12-30)
+
+*Add :*
+
+- the history of today's schedule shows when emergency outages started and ended
+- today's schedule is published during emergency outages even when no outages are planned
+
 ### [v1.4.4](https://github.com/yatsyshynoleksandr/power-monitor/tree/v1.4.4) (2026-12-30)
 
 *Add :*

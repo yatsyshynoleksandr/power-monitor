@@ -75,7 +75,7 @@ def parse_time(value: str) -> datetime:
 
 
 HEALTH_RUNS = 5      # mirror runs looked at per check (GitHub allows 60 anonymous requests/hour)
-STATE_FORMAT = 2     # bump when the document has to be re-read after an upgrade (drops the saved ETag)
+STATE_FORMAT = 3     # bump when the document has to be re-read after an upgrade (drops the saved ETag)
 EMERGENCY = "🚨 *Екстрені відключення:* плановий графік не діє"
 UNCERTAIN = "⚠️ Можливі екстрені відключення, графік може не діяти"
 KEEP_DAYS = 14       # how long per-date state is kept (plan vs fact in reports)
@@ -179,21 +179,23 @@ def diff_text(old: str, new: str) -> str:
 class DayState:
     def __init__(self, slots: str, message_id: Optional[int] = None,
                  history: Optional[list] = None, last_text: Optional[str] = None,
-                 pinned: bool = False):
+                 pinned: bool = False, emergency: bool = False):
         self.slots = slots
         self.message_id = message_id
         self.history = history or []
         self.last_text = last_text
         self.pinned = pinned  # message_id is pinned by the bot
+        self.emergency = emergency  # the history has a start of emergency outages without an end
 
     def to_dict(self) -> dict:
         return {"slots": self.slots, "message_id": self.message_id,
-                "history": self.history, "last_text": self.last_text, "pinned": self.pinned}
+                "history": self.history, "last_text": self.last_text, "pinned": self.pinned,
+                "emergency": self.emergency}
 
     @classmethod
     def from_dict(cls, d: dict) -> "DayState":
         return cls(d["slots"], d.get("message_id"), d.get("history", []), d.get("last_text"),
-                   d.get("pinned", False))
+                   d.get("pinned", False), d.get("emergency", False))
 
 
 class DtekWatcher:
@@ -385,9 +387,22 @@ class DtekWatcher:
                 else:
                     day.history.append(f"{stamp} — {diff_text(day.slots, slots)}")
                 day.slots = slots
+        self._log_emergency(self.days.get(today.isoformat()), stamp)
         await self.sync_messages()
         self._prune(today)
         self.save()
+
+    def _log_emergency(self, day: Optional[DayState], stamp: str):
+        """Add the start and the end of emergency outages to today's history. The start also makes
+        a day without planned outages published. UNCERTAIN neither starts nor ends them."""
+        if day is None:
+            return
+        if self.note == EMERGENCY and not day.emergency:
+            day.history.append(f"{stamp} — 🚨 екстрені відключення")
+            day.emergency = True
+        elif self.note is None and day.emergency:
+            day.history.append(f"{stamp} — ✅ екстрені відключення скасовано")
+            day.emergency = False
 
     async def sync_messages(self):
         """Make every current/future published message match its rendered text (also retries
